@@ -109,6 +109,7 @@ CATALOG = (
         "Internet en communicatie",
         (
             Package("firefox", "Firefox", program="firefox"),
+            Package("brave", "Brave"),
             Package("chromium", "Chromium"),
             Package("thunderbird", "Thunderbird (e-mail)"),
             Package("signal-desktop", "Signal"),
@@ -158,6 +159,14 @@ CATALOG = (
         ),
     ),
     (
+        "Media-center en emulatie",
+        (
+            Package("kodi", "Kodi"),
+            Package("retroarch-free", "RetroArch met vrije emulators"),
+            Package("retroarch-full", "RetroArch met alle emulators (ook niet-vrije)", unfree=True),
+        ),
+    ),
+    (
         "Games",
         (Package("steam", "Steam", unfree=True, program="steam"),),
     ),
@@ -177,6 +186,110 @@ CATALOG = (
 )
 
 _DEFAULT_ON = {"firefox", "git", "htop", "wget", "curl", "unzip"}
+
+
+# Gereedschap dat alleen wordt geïnstalleerd als het in jouw nixpkgs bestaat.
+# Elke regel is een pakket; "a|b" betekent: probeer a, anders b (Debian-namen verschillen
+# soms van die in nixpkgs). Wat nergens bestaat wordt stilletjes overgeslagen.
+# (sleutel, label, standaard, uitleg, sectie, pakketten)
+TOOL_SETS = (
+    (
+        "tools_system",
+        "Systeem- en procesdiagnose",
+        True,
+        "btop, lsof, strace, ncdu, file en meer",
+        "Terminalgereedschap",
+        ("btop", "htop", "lsof", "strace", "ltrace", "ncdu", "iotop", "psmisc", "sysstat", "file"),
+    ),
+    (
+        "tools_network",
+        "Netwerk en netwerkdiagnose",
+        True,
+        "nmap, tcpdump, mtr, iperf3, dig en meer",
+        "Terminalgereedschap",
+        (
+            "arp-scan", "arping", "dnsutils|bind", "fping", "iftop", "iperf3", "mtr|mtr-tiny",
+            "ncat|nmap", "netdiscover", "netmask", "netsniff-ng", "nload", "nmap", "nbtscan",
+            "socat", "tcpdump", "traceroute", "wireshark-cli|tshark", "whois", "wget",
+            "openssh|openssh-client",
+        ),
+    ),
+    (
+        "tools_terminal",
+        "Terminalgereedschap en tekstbewerking",
+        True,
+        "bat, fd, fzf, jq, micro, tmux, pandoc en meer",
+        "Terminalgereedschap",
+        (
+            "bat", "fd|fd-find", "fzf", "jq", "glow", "kitty", "micro", "mc", "tmux", "terminator",
+            "ripgrep", "pandoc", "shellcheck", "rsync", "tree", "calcurse", "newsboat",
+            "taskwarrior3|taskwarrior2|taskwarrior", "sc-im", "wordgrinder",
+        ),
+    ),
+    (
+        "tools_hardware",
+        "Hardware- en schijfdiagnose",
+        True,
+        "smartmontools, pciutils, usbutils, lshw, nvme-cli en meer",
+        "Terminalgereedschap",
+        (
+            "smartmontools", "pciutils", "usbutils", "lshw", "hdparm", "nvme-cli", "dmidecode",
+            "lm_sensors", "parted", "gptfdisk",
+        ),
+    ),
+    (
+        "tools_security",
+        "Beveiligingsonderzoek",
+        False,
+        "Scanners, DNS-onderzoek, reverse engineering. Alleen op eigen systemen of met toestemming.",
+        "Terminalgereedschap",
+        (
+            "binwalk", "dnsenum", "dnsmap", "dnsrecon", "dnstracer", "dnswalk", "dmitry",
+            "enum4linux", "exploitdb", "fierce", "feroxbuster", "ffuf", "foremost", "hashdeep",
+            "hping|hping3", "lynis", "masscan", "netexec", "nikto", "radare2", "steghide",
+            "wafw00f", "whatweb", "yara",
+        ),
+    ),
+    (
+        "tools_games",
+        "Terminalspelletjes",
+        False,
+        "nethack, angband, crawl, bsdgames en meer",
+        "Terminalgereedschap",
+        (
+            "angband", "bastet", "bsdgames", "cataclysm-dda", "crawl", "greed", "moon-buggy",
+            "ninvaders", "nethack|nethack-console", "nsnake", "nudoku", "tty-solitaire",
+        ),
+    ),
+    (
+        "tools_webcam",
+        "Webcam en video4linux",
+        False,
+        "v4l-utils en guvcview",
+        "Apparaten en bestandssystemen",
+        ("v4l-utils", "guvcview"),
+    ),
+    (
+        "tools_ntfs_exfat",
+        "NTFS- en exFAT-ondersteuning",
+        False,
+        "Voor Windows-schijven en usb-sticks",
+        "Apparaten en bestandssystemen",
+        ("ntfs3g", "exfatprogs"),
+    ),
+    (
+        "tools_smartcard",
+        "Smartcards en kaartlezers",
+        False,
+        "Zet pcscd aan, met pcsc-tools en opensc",
+        "Apparaten en bestandssystemen",
+        ("pcsc-tools", "opensc"),
+    ),
+)
+
+
+def _tool_fields() -> tuple:
+    return tuple(Field(key, label, "bool", default, help, section=section) for key, label, default, help, section, _p in TOOL_SETS)
 
 
 def pkg_key(attr: str) -> str:
@@ -445,6 +558,7 @@ SCHEMA = (
             ),
         ),
     ),
+    Group("tools", "Gereedschap", _tool_fields()),
     Group(
         "dotfiles",
         "Dotfiles",
@@ -487,6 +601,32 @@ SCHEMA = (
                 False,
                 "Wordt vanzelf aangezet als je iets kiest dat het nodig heeft",
                 section="Nix",
+            ),
+            Field(
+                "auto_upgrade",
+                "Automatisch updaten",
+                "bool",
+                False,
+                "Haalt de nieuwste nixpkgs op en past die toe. Vereist flake en een absolute uitvoermap.",
+                section="Updates",
+            ),
+            Field(
+                "auto_upgrade_when",
+                "Wanneer",
+                "choice",
+                "Sun 04:40",
+                choices=(("04:40", "Elke nacht om 04:40"), ("Sun 04:40", "Elke zondag om 04:40")),
+                visible_if=("auto_upgrade", True),
+                section="Updates",
+            ),
+            Field(
+                "auto_upgrade_reboot",
+                "Zo nodig zelf herstarten",
+                "bool",
+                False,
+                "Na een kernel-update. Laat dit uit op een computer waar je aan werkt.",
+                visible_if=("auto_upgrade", True),
+                section="Updates",
             ),
             Field("auto_gc", "Wekelijks oude versies opruimen", "bool", True, section="Nix"),
             Field("optimise_store", "Opslag automatisch optimaliseren", "bool", True, section="Nix"),

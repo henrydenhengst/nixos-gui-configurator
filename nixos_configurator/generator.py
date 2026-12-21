@@ -18,7 +18,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .options import ALL_FIELDS, CATALOG, FIELDS_BY_KEY, SHELLS, TILING, default_prefs, pkg_key
+from .options import ALL_FIELDS, CATALOG, FIELDS_BY_KEY, SHELLS, TILING, TOOL_SETS, default_prefs, pkg_key
 
 MARKER = "Gegenereerd door nixos-configurator"
 HEADER = (
@@ -38,6 +38,7 @@ _GRUB_DEV = re.compile(r"^/dev/[A-Za-z0-9/_-]+$")
 _ATTR = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*(\.[A-Za-z_][A-Za-z0-9_'-]*)*$")
 _REPO = re.compile(r"^(https://|ssh://git@|git@)[A-Za-z0-9._~%+@:/-]+$")
 _HM_BRANCH = re.compile(r"^nixos-(\d{2}\.\d{2})$")
+_AUTO_DIR = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
 _NIX_KEYWORDS = {"if", "then", "else", "let", "in", "with", "rec", "inherit", "assert", "or"}
 
 
@@ -95,6 +96,14 @@ def unfree_reasons(p: dict) -> list[str]:
     return reasons
 
 
+def absolute_output_dir(p: dict) -> str:
+    """De uitvoermap als absoluut pad; ~/ wordt /home/<gebruiker>/ (nodig voor automatische updates)."""
+    out = p["output_dir"].strip().rstrip("/")
+    if out.startswith("~/"):
+        return f"/home/{p['user_name']}/{out[2:]}"
+    return out
+
+
 def validate(p: dict) -> list[str]:
     errors: list[str] = []
     for f in ALL_FIELDS:
@@ -122,6 +131,11 @@ def validate(p: dict) -> list[str]:
         errors.append("Nixpkgs-tak: ongeldige naam, bv. nixos-26.05")
     if not p["output_dir"].strip():
         errors.append("Uitvoermap: mag niet leeg zijn")
+    if p["auto_upgrade"]:
+        if not p["flake"]:
+            errors.append("Automatisch updaten: zet \"Flake gebruiken\" aan (bij Nix en uitvoer)")
+        elif not _AUTO_DIR.match(absolute_output_dir(p)):
+            errors.append("Automatisch updaten: de uitvoermap moet een absoluut pad zijn (of beginnen met ~/), zonder spaties")
     repo = p["dotfiles_repo"].strip()
     if repo and not _REPO.match(repo):
         errors.append("Git-adres van je dotfiles: verwacht https://..., git@host:pad of ssh://git@host/pad")
@@ -442,6 +456,10 @@ def _hardware(p: dict) -> Module:
             "hardware.bluetooth.enable = true;",
             "hardware.bluetooth.powerOnBoot = true;",
         )
+    if p["tools_ntfs_exfat"]:
+        m.add("NTFS- en exFAT-ondersteuning", 'boot.supportedFilesystems = [ "ntfs" "exfat" ];')
+    if p["tools_smartcard"]:
+        m.add("Smartcards en kaartlezers", "services.pcscd.enable = true;")
     if p["printing"]:
         m.add(
             "Printers (inclusief ontdekken van netwerkprinters)",
@@ -563,6 +581,20 @@ def _nix(p: dict) -> Module:
     if p["allow_unfree"] or reasons:
         why = f" (nodig voor: {', '.join(reasons)})" if reasons else ""
         m.add(f"Niet-vrije software toestaan{why}", "nixpkgs.config.allowUnfree = true;")
+    if p["auto_upgrade"]:
+        inputs = ["nixpkgs"] + (["home-manager"] if p["dotfiles_tool"] == "home-manager" else [])
+        flags = " ".join(f'"--update-input" {nstr(i)}' for i in inputs)
+        target = f"path:{absolute_output_dir(p)}#{p['hostname']}"
+        m.add(
+            "Automatisch updaten (de lock-file wordt niet aangepast; elke keer de nieuwste nixpkgs)",
+            "system.autoUpgrade = {\n"
+            "  enable = true;\n"
+            f"  flake = {nstr(target)};\n"
+            f'  flags = [ {flags} "--no-write-lock-file" ];\n'
+            f"  dates = {nstr(p['auto_upgrade_when'])};\n"
+            f"  allowReboot = {nbool(p['auto_upgrade_reboot'])};\n"
+            "};",
+        )
     if p["auto_gc"]:
         m.add(
             "Wekelijks oude versies opruimen",
@@ -574,6 +606,53 @@ def _nix(p: dict) -> Module:
         )
     if p["optimise_store"]:
         m.add("Dubbele bestanden in de Nix-opslag samenvoegen", "nix.optimise.automatic = true;")
+    return m
+
+
+class _ToolsModule(Module):
+    """Pakketten die alleen worden geïnstalleerd als ze in deze nixpkgs bestaan.
+
+    Per pakket probeert Nix de namen van links naar rechts. Een naam die niet bestaat,
+    verwijderd is of hier niet draait (ander platform, niet-vrij zonder toestemming,
+    kapot) wordt overgeslagen; de rest wordt gewoon geïnstalleerd.
+    """
+
+    def render(self) -> str:
+        blocks = []
+        for comment, lines in self.sections:
+            body = "\n".join(f"    {ln}" for ln in lines)
+            blocks.append(f"    # {comment}\n{body}")
+        listing = "\n\n".join(blocks)
+        return (
+            f"{HEADER}\n"
+            "{ pkgs, ... }:\n"
+            "let\n"
+            "  # Het eerste pakket uit de lijst dat hier bestaat en bruikbaar is; anders niets.\n"
+            "  pick = names:\n"
+            "    let\n"
+            "      usable = name:\n"
+            "        let\n"
+            "          found = builtins.tryEval (\n"
+            "            let p = pkgs.${name} or null;\n"
+            "            in if p != null && (p.meta.available or true) then p else null\n"
+            "          );\n"
+            "        in if found.success then found.value else null;\n"
+            "      all = builtins.filter (p: p != null) (map usable names);\n"
+            "    in if all == [ ] then [ ] else [ (builtins.head all) ];\n"
+            "in\n"
+            "{\n"
+            "  environment.systemPackages = builtins.concatMap pick [\n"
+            f"{listing}\n"
+            "  ];\n"
+            "}\n"
+        )
+
+
+def _tools(p: dict) -> Module:
+    m = _ToolsModule()
+    for key, label, _default, _help, _section, packages in TOOL_SETS:
+        if p[key]:
+            m.add(label, *("[ " + " ".join(nstr(n) for n in pkg.split("|")) + " ]" for pkg in packages))
     return m
 
 
@@ -669,6 +748,7 @@ MODULES = (
     ("users", _users),
     ("packages", _packages),
     ("services", _services),
+    ("tools", _tools),
     ("dotfiles", _dotfiles),
     ("nix", _nix),
 )
@@ -801,6 +881,8 @@ def next_steps(prefs: dict | None) -> list[str]:
             steps.append("Wil je later een dotfiles-repo koppelen? Vul het git-adres in en schrijf opnieuw uit.")
     if p["ollama"]:
         steps.append("Taalmodel ophalen, bv.: ollama pull llama3.2")
+    if p["tools_security"]:
+        steps.append("Beveiligingstools: gebruik ze alleen op systemen en netwerken van jezelf of met toestemming.")
     if p["pkg.claude-code"]:
         steps.append("Claude Code: start met 'claude' en log eenmalig in.")
     return steps

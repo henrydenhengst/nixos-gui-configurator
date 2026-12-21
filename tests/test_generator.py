@@ -17,7 +17,7 @@ from nixos_configurator.generator import (  # noqa: E402
     next_steps,
     write_files,
 )
-from nixos_configurator.options import ALL_FIELDS, CATALOG, pkg_key  # noqa: E402
+from nixos_configurator.options import ALL_FIELDS, CATALOG, TOOL_SETS, pkg_key  # noqa: E402
 
 HAS_NIX = shutil.which("nix-instantiate") is not None
 
@@ -79,6 +79,15 @@ class SyntaxTests(unittest.TestCase):
             for repo in ("", "https://codeberg.org/jij/dotfiles.git"):
                 with self.subTest(tool=tool, repo=repo):
                     self.assert_parses({"dotfiles_tool": tool, "dotfiles_repo": repo})
+
+    def test_every_tool_set_parses(self):
+        for key, *_rest in TOOL_SETS:
+            with self.subTest(key=key):
+                self.assert_parses({key: True})
+
+    def test_auto_upgrade_parses(self):
+        self.assert_parses({"auto_upgrade": True, "auto_upgrade_reboot": True, "auto_upgrade_when": "04:40"})
+        self.assert_parses({"auto_upgrade": True, "dotfiles_tool": "home-manager"})
 
     def test_home_manager_on_unstable(self):
         self.assert_parses({"dotfiles_tool": "home-manager", "nixpkgs_branch": "nixos-unstable"})
@@ -235,11 +244,130 @@ class ContentTests(unittest.TestCase):
         self.assertNotIn("open-webui", orphan)
         self.assertTrue(any("ollama pull" in step for step in next_steps({"ollama": True})))
 
+    def test_tools_module_follows_switches(self):
+        files = files_dict({})
+        self.assertIn('[ "btop" ]', files["modules/tools.nix"])
+        self.assertIn('[ "fd" "fd-find" ]', files["modules/tools.nix"])
+        self.assertNotIn("nikto", files["modules/tools.nix"])  # beveiliging staat standaard uit
+        self.assertNotIn("nethack", files["modules/tools.nix"])
+        self.assertIn("./modules/tools.nix", files["configuration.nix"])
+        everything_off = {key: False for key, *_r in TOOL_SETS}
+        self.assertNotIn("modules/tools.nix", files_dict(everything_off))
+
+    def test_user_tool_list_is_covered(self):
+        wanted = (
+            "angband arp-scan arping bastet bat binwalk bsdgames btop calcurse cataclysm-dda crawl dnsenum dnsmap "
+            "dnsrecon dnstracer dnswalk dmitry enum4linux exploitdb fierce file feroxbuster ffuf fping foremost fzf "
+            "glow greed hashdeep iftop iperf3 jq kitty lsof lynis masscan mc micro moon-buggy ncdu netdiscover "
+            "netmask netsniff-ng newsboat ninvaders nload nmap nbtscan nsnake nudoku pandoc radare2 ripgrep rsync "
+            "sc-im shellcheck socat steghide strace taskwarrior tcpdump terminator tmux traceroute tree "
+            "tty-solitaire wafw00f whatweb whois wget wordgrinder yara netexec nikto"
+        ).split()
+        everything = files_dict({key: True for key, *_r in TOOL_SETS})["modules/tools.nix"]
+        for name in wanted:
+            with self.subTest(tool=name):
+                self.assertTrue(f'"{name}"' in everything or f'"{name}3"' in everything, name)
+        # Debian-namen die in nixpkgs anders heten staan als alternatief of onder een andere naam
+        for debian, nixpkgs in (("dnsutils", "dnsutils"), ("fd-find", "fd"), ("openssh-client", "openssh"),
+                                ("mtr-tiny", "mtr"), ("hping3", "hping"), ("tshark", "wireshark-cli"),
+                                ("searchsploit", "exploitdb"), ("ncat", "ncat"), ("nethack-console", "nethack")):
+            with self.subTest(debian=debian):
+                self.assertIn(f'"{nixpkgs}"', everything)
+
+    def test_ntfs_and_smartcard(self):
+        hw = files_dict({"tools_ntfs_exfat": True, "tools_smartcard": True})["modules/hardware.nix"]
+        self.assertIn('boot.supportedFilesystems = [ "ntfs" "exfat" ];', hw)
+        self.assertIn("services.pcscd.enable = true;", hw)
+        tools = files_dict({"tools_ntfs_exfat": True, "tools_smartcard": True})["modules/tools.nix"]
+        for name in ("ntfs3g", "exfatprogs", "pcsc-tools", "opensc"):
+            self.assertIn(f'"{name}"', tools)
+        plain = files_dict({})["modules/hardware.nix"]
+        self.assertNotIn("supportedFilesystems", plain)
+        self.assertNotIn("pcscd", plain)
+
+    def test_webcam(self):
+        self.assertIn('"v4l-utils"', files_dict({"tools_webcam": True})["modules/tools.nix"])
+        self.assertNotIn("v4l-utils", files_dict({})["modules/tools.nix"])
+
+    def test_auto_upgrade(self):
+        off = files_dict({})["modules/nix.nix"]
+        self.assertNotIn("autoUpgrade", off)
+        on = files_dict({"auto_upgrade": True, "hostname": "pc", "user_name": "jan", "output_dir": "~/cfg"})["modules/nix.nix"]
+        self.assertIn('flake = "path:/home/jan/cfg#pc";', on)
+        self.assertIn('"--no-write-lock-file"', on)
+        self.assertIn('dates = "Sun 04:40";', on)
+        self.assertIn("allowReboot = false;", on)
+        self.assertNotIn("home-manager", on)
+        reboot = files_dict({"auto_upgrade": True, "auto_upgrade_reboot": True, "auto_upgrade_when": "04:40"})["modules/nix.nix"]
+        self.assertIn("allowReboot = true;", reboot)
+        self.assertIn('dates = "04:40";', reboot)
+        hm = files_dict({"auto_upgrade": True, "dotfiles_tool": "home-manager"})["modules/nix.nix"]
+        self.assertIn('"--update-input" "home-manager"', hm)
+
+    def test_absolute_output_dir_is_kept(self):
+        nix = files_dict({"auto_upgrade": True, "output_dir": "/srv/nixos"})["modules/nix.nix"]
+        self.assertIn("path:/srv/nixos#", nix)
+
+    def test_browsers_media_and_emulation(self):
+        files = files_dict({"pkg.brave": True, "pkg.kodi": True, "pkg.retroarch-free": True})
+        for name in ("  brave\n", "  kodi\n", "  retroarch-free\n"):
+            self.assertIn(name, files["modules/packages.nix"])
+        self.assertIn("programs.firefox.enable = true;", files["modules/packages.nix"])  # firefox staat standaard aan
+        self.assertNotIn("allowUnfree", files["modules/nix.nix"])
+        full = files_dict({"pkg.retroarch-full": True})
+        self.assertIn("allowUnfree = true", full["modules/nix.nix"])
+
+    def test_security_tools_note(self):
+        self.assertTrue(any("toestemming" in step for step in next_steps({"tools_security": True})))
+        self.assertFalse(any("toestemming" in step for step in next_steps({})))
+
     def test_every_catalog_package_has_a_switch(self):
         keys = {f.key for f in ALL_FIELDS}
         for _c, pkgs in CATALOG:
             for pk in pkgs:
                 self.assertIn(pkg_key(pk.attr), keys)
+
+
+@unittest.skipUnless(HAS_NIX, "nix-instantiate ontbreekt")
+class ToolsEvaluationTests(unittest.TestCase):
+    """Laat tools.nix echt evalueren tegen een nagemaakte pkgs."""
+
+    FAKE_PKGS = """{
+      goed = { name = "goed"; meta.available = true; };
+      onbruikbaar = { name = "onbruikbaar"; meta.available = false; };
+      verwijderd = throw "verwijderd uit nixpkgs";
+      zonder-meta = { name = "zonder-meta"; };
+      nieuw = { name = "nieuw"; meta.available = true; };
+    }"""
+
+    def evaluate(self, packages):
+        with tempfile.TemporaryDirectory() as td:
+            body = "\n".join("    [ " + " ".join(f'"{n}"' for n in group) + " ]" for group in packages)
+            module = files_dict({"tools_system": True})["modules/tools.nix"]
+            start = module.index("builtins.concatMap pick [\n") + len("builtins.concatMap pick [\n")
+            end = module.index("  ];\n}\n")
+            path = Path(td) / "tools.nix"
+            path.write_text(module[:start] + body + "\n" + module[end:], encoding="utf-8")
+            expr = f"map (p: p.name) ((import {path} {{ pkgs = {self.FAKE_PKGS}; }}).environment.systemPackages)"
+            proc = subprocess.run(
+                ["nix-instantiate", "--eval", "--strict", "--json", "-E", expr],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            import json
+
+            return json.loads(proc.stdout)
+
+    def test_missing_unusable_and_removed_packages_are_skipped(self):
+        names = self.evaluate([["goed"], ["bestaat-niet"], ["onbruikbaar"], ["verwijderd"], ["zonder-meta"]])
+        self.assertEqual(names, ["goed", "zonder-meta"])
+
+    def test_alternative_names(self):
+        self.assertEqual(self.evaluate([["oud", "nieuw"]]), ["nieuw"])
+        self.assertEqual(self.evaluate([["verwijderd", "oud", "goed", "nieuw"]]), ["goed"])
+        self.assertEqual(self.evaluate([["oud", "ook-oud"]]), [])
 
 
 class ValidationTests(unittest.TestCase):
@@ -276,6 +404,12 @@ class ValidationTests(unittest.TestCase):
         for bad in ('https://x.org/a"; evil', "https://x.org/a b", "ftp://x.org/a", "https://x.org/$(id)", "-x"):
             with self.subTest(repo=bad):
                 self.assert_rejected({"dotfiles_tool": "chezmoi", "dotfiles_repo": bad}, "Git-adres")
+
+    def test_auto_upgrade_needs_flake_and_absolute_dir(self):
+        self.assert_rejected({"auto_upgrade": True, "flake": False}, "Automatisch updaten")
+        self.assert_rejected({"auto_upgrade": True, "output_dir": "relatief/pad"}, "absoluut pad")
+        self.assert_rejected({"auto_upgrade": True, "output_dir": "/pad met spaties"}, "absoluut pad")
+        generate({"auto_upgrade": False, "output_dir": "relatief/pad"})  # zonder updates is dit prima
 
     def test_home_manager_needs_flake(self):
         self.assert_rejected({"dotfiles_tool": "home-manager", "flake": False}, "Home Manager")

@@ -10,7 +10,7 @@ NixOS-configuratie van uit.
 ├── hardware-configuration.nix   jouw hardware, wordt nooit aangepast
 ├── modules/
 │   ├── boot.nix  locale.nix  network.nix  desktop.nix  hardware.nix
-│   └── users.nix  packages.nix  services.nix  dotfiles.nix  nix.nix   (alleen als er iets in staat)
+│   └── users.nix  packages.nix  services.nix  tools.nix  dotfiles.nix  nix.nix   (alleen als er iets in staat)
 ├── custom.nix                   van jou, wordt nooit overschreven
 ├── home.nix                     alleen met Home Manager
 ├── home-custom.nix              alleen met Home Manager; van jou, wordt nooit overschreven
@@ -61,6 +61,24 @@ De configurator installeert alleen de programma's. De standaardconfig van Hyprla
 verwacht kitty en die van niri alacritty, dus die staan er altijd bij. Je eigen
 instellingen (toetsen, thema, balkindeling) horen in je dotfiles.
 
+## Gereedschap
+
+Op de pagina Gereedschap zet je sets terminalprogramma's aan: systeem- en procesdiagnose,
+netwerk, terminalgereedschap en tekstbewerking, hardware- en schijfdiagnose, beveiligingsonderzoek,
+terminalspelletjes, webcam (video4linux), NTFS en exFAT, en smartcards (pcscd).
+
+Elk pakket wordt in `modules/tools.nix` pas bij het bouwen gecontroleerd. Bestaat een naam niet in
+jouw nixpkgs (of is hij verwijderd, kapot of niet-vrij zonder toestemming), dan slaat Nix hem
+over en gaat de rest gewoon door. Namen die in Debian anders heten staan met een alternatief,
+bijvoorbeeld `fd` of `fd-find`: het eerste dat bestaat wint.
+
+## Automatisch updaten
+
+Onder Nix en uitvoer zet je automatisch updaten aan, elke nacht of elke zondag, met of zonder
+herstarten. Dit gebruikt `system.autoUpgrade` en haalt telkens de nieuwste nixpkgs op zonder
+je lock-file te veranderen. Het vereist een flake en een absolute uitvoermap (of `~/...`).
+Heeft de computer geen vaste uitvoermap meer, dan stopt het updaten.
+
 ## Dotfiles
 
 Op de pagina Dotfiles kies je hoe je je persoonlijke instellingen beheert.
@@ -103,6 +121,7 @@ Inloggen en API-sleutels regel je zelf; de configurator slaat die nergens op.
 - Alleen één hoofdgebruiker in de GUI; meer gebruikers kan via `extra_users` in het JSON-bestand.
 - Interface en teksten zijn Nederlands; vertalen kan later via gettext.
 - Home Manager geldt alleen voor de hoofdgebruiker.
+- Automatisch updaten is geschreven maar nog niet op een echte machine gedraaid.
 - Ollama gebruikt de standaardinstelling van nixpkgs. Wil je GPU-versnelling (CUDA of ROCm), zet dat dan in `custom.nix`.
 - Nog niet ingebouwd: partitioneren, een knop die zelf `switch` uitvoert.
 
