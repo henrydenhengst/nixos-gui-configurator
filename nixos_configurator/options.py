@@ -19,8 +19,18 @@ class Field:
     default: object
     help: str = ""
     choices: tuple = ()  # ((waarde, label), ...)
-    visible_if: tuple | None = None  # (andere_sleutel, vereiste_waarde)
+    # (andere_sleutel, vereiste_waarde) of (andere_sleutel, (waarde1, waarde2, ...))
+    visible_if: tuple | None = None
     section: str = ""  # kopje binnen de pagina in de GUI
+
+
+def is_visible(f: "Field", prefs: dict) -> bool:
+    """Hoort dit veld bij de huidige keuzes? (Verborgen velden worden genegeerd.)"""
+    if not f.visible_if:
+        return True
+    other, needed = f.visible_if
+    value = prefs.get(other)
+    return value in needed if isinstance(needed, tuple) else value == needed
 
 
 @dataclass(frozen=True)
@@ -77,9 +87,22 @@ DESKTOPS = (
     ("xfce", "Xfce"),
     ("cosmic", "COSMIC"),
     ("hyprland", "Hyprland (tegelend vensterbeheer)"),
+    ("niri", "niri (tegelend, scrollend vensterbeheer)"),
 )
 
+TILING = ("hyprland", "niri")
+
 SHELLS = (("bash", "Bash"), ("zsh", "Zsh"), ("fish", "Fish"))
+
+DOTFILE_TOOLS = (
+    ("none", "Geen"),
+    ("home-manager", "Home Manager (declaratief, vereist flake)"),
+    ("chezmoi", "chezmoi"),
+    ("yadm", "yadm"),
+    ("stow", "GNU Stow"),
+)
+
+AI_CATEGORY = "AI-agents voor in de terminal"
 
 CATALOG = (
     (
@@ -138,6 +161,19 @@ CATALOG = (
         "Games",
         (Package("steam", "Steam", unfree=True, program="steam"),),
     ),
+    (
+        AI_CATEGORY,
+        (
+            Package("claude-code", "Claude Code", unfree=True),
+            Package("codex", "OpenAI Codex CLI"),
+            Package("gemini-cli", "Gemini CLI"),
+            Package("opencode", "opencode"),
+            Package("aider-chat", "Aider"),
+            Package("goose-cli", "Goose"),
+            Package("nodejs", "Node.js (voor MCP-servers via npx)"),
+            Package("uv", "uv (voor MCP-servers en Python-tools via uvx)"),
+        ),
+    ),
 )
 
 _DEFAULT_ON = {"firefox", "git", "htop", "wget", "curl", "unzip"}
@@ -147,9 +183,11 @@ def pkg_key(attr: str) -> str:
     return f"pkg.{attr}"
 
 
-def _package_fields() -> tuple:
+def _package_fields(only: str | None = None, exclude: str | None = None) -> tuple:
     fields = []
     for category, packages in CATALOG:
+        if (only and category != only) or (exclude and category == exclude):
+            continue
         for p in packages:
             fields.append(
                 Field(
@@ -161,6 +199,8 @@ def _package_fields() -> tuple:
                     section=category,
                 )
             )
+    if only:
+        return tuple(fields)
     fields.append(
         Field(
             "extra_packages",
@@ -257,7 +297,84 @@ SCHEMA = (
     Group(
         "desktop",
         "Bureaublad",
-        (Field("desktop", "Bureaublad", "choice", "gnome", choices=DESKTOPS),),
+        (
+            Field("desktop", "Bureaublad", "choice", "gnome", choices=DESKTOPS),
+            Field(
+                "hypr_uwsm",
+                "Sessiebeheer met UWSM",
+                "bool",
+                False,
+                "Start Hyprland als systemd-sessie. Aanbevolen door Hyprland zelf, maar een andere manier van opstarten.",
+                visible_if=("desktop", "hyprland"),
+                section="Hyprland",
+            ),
+            Field(
+                "hypr_lock",
+                "Schermvergrendeling (hyprlock)",
+                "bool",
+                True,
+                visible_if=("desktop", "hyprland"),
+                section="Hyprland",
+            ),
+            Field(
+                "niri_xwayland",
+                "Ook X11-programma's draaien (xwayland-satellite)",
+                "bool",
+                True,
+                "Nodig voor programma's als Steam en Discord die nog niet Wayland-native zijn",
+                visible_if=("desktop", "niri"),
+                section="niri",
+            ),
+            Field(
+                "niri_lock",
+                "Schermvergrendeling (swaylock)",
+                "bool",
+                True,
+                visible_if=("desktop", "niri"),
+                section="niri",
+            ),
+            Field(
+                "wm_bar",
+                "Statusbalk (Waybar)",
+                "bool",
+                True,
+                "Zonder balk zie je geen klok of werkruimtes",
+                visible_if=("desktop", TILING),
+                section="Hulpprogramma's voor Hyprland en niri",
+            ),
+            Field(
+                "wm_launcher",
+                "Programmastarter (fuzzel)",
+                "bool",
+                True,
+                visible_if=("desktop", TILING),
+                section="Hulpprogramma's voor Hyprland en niri",
+            ),
+            Field(
+                "wm_notifications",
+                "Meldingen (mako)",
+                "bool",
+                True,
+                visible_if=("desktop", TILING),
+                section="Hulpprogramma's voor Hyprland en niri",
+            ),
+            Field(
+                "wm_screenshots",
+                "Schermafdrukken (grim en slurp)",
+                "bool",
+                True,
+                visible_if=("desktop", TILING),
+                section="Hulpprogramma's voor Hyprland en niri",
+            ),
+            Field(
+                "wm_clipboard",
+                "Klembord voor de terminal (wl-clipboard)",
+                "bool",
+                True,
+                visible_if=("desktop", TILING),
+                section="Hulpprogramma's voor Hyprland en niri",
+            ),
+        ),
     ),
     Group(
         "hardware",
@@ -303,7 +420,53 @@ SCHEMA = (
             Field("user_shell", "Shell", "choice", "bash", choices=SHELLS),
         ),
     ),
-    Group("software", "Programma's", _package_fields()),
+    Group("software", "Programma's", _package_fields(exclude=AI_CATEGORY)),
+    Group(
+        "ai",
+        "AI-agents",
+        _package_fields(only=AI_CATEGORY)
+        + (
+            Field(
+                "ollama",
+                "Ollama (taalmodellen lokaal draaien)",
+                "bool",
+                False,
+                "Modellen haal je daarna zelf binnen, bv. met: ollama pull llama3.2",
+                section="Lokale modellen",
+            ),
+            Field(
+                "open_webui",
+                "Open WebUI (chatten in de browser)",
+                "bool",
+                False,
+                "Bereikbaar op http://localhost:8080 en alleen zinvol samen met Ollama",
+                visible_if=("ollama", True),
+                section="Lokale modellen",
+            ),
+        ),
+    ),
+    Group(
+        "dotfiles",
+        "Dotfiles",
+        (
+            Field(
+                "dotfiles_tool",
+                "Hoe beheer je je dotfiles?",
+                "choice",
+                "none",
+                "Dotfiles zijn je persoonlijke instellingen, zoals ~/.config",
+                choices=DOTFILE_TOOLS,
+            ),
+            Field(
+                "dotfiles_repo",
+                "Git-adres van je dotfiles",
+                "text",
+                "",
+                "Bv. https://github.com/jij/dotfiles. Leeg laten als je dit later doet.",
+                visible_if=("dotfiles_tool", ("home-manager", "chezmoi", "yadm", "stow")),
+            ),
+        ),
+    ),
     Group(
         "services",
         "Services",

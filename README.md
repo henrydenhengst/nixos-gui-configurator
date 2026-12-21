@@ -10,8 +10,10 @@ NixOS-configuratie van uit.
 ├── hardware-configuration.nix   jouw hardware, wordt nooit aangepast
 ├── modules/
 │   ├── boot.nix  locale.nix  network.nix  desktop.nix  hardware.nix
-│   └── users.nix  packages.nix  services.nix  nix.nix   (alleen als er iets in staat)
+│   └── users.nix  packages.nix  services.nix  dotfiles.nix  nix.nix   (alleen als er iets in staat)
 ├── custom.nix                   van jou, wordt nooit overschreven
+├── home.nix                     alleen met Home Manager
+├── home-custom.nix              alleen met Home Manager; van jou, wordt nooit overschreven
 └── .nixos-configurator.json     je voorkeuren (om later verder te gaan)
 ```
 
@@ -47,6 +49,40 @@ doet een `dry-build`. Rollback blijft gewoon mogelijk via het bootmenu.
 Zit je uitvoermap in een git-repository, voeg de bestanden dan toe met `git add`;
 flakes zien alleen bestanden die git kent.
 
+## Tegelende bureaubladen: Hyprland en niri
+
+Kies je Hyprland of niri, dan verschijnen er extra opties.
+
+- **Hyprland:** UWSM-sessiebeheer (aan/uit) en schermvergrendeling met hyprlock.
+- **niri:** X11-programma's via xwayland-satellite en schermvergrendeling met swaylock.
+- **Beide:** Waybar, fuzzel, mako, grim en slurp, en wl-clipboard.
+
+De configurator installeert alleen de programma's. De standaardconfig van Hyprland
+verwacht kitty en die van niri alacritty, dus die staan er altijd bij. Je eigen
+instellingen (toetsen, thema, balkindeling) horen in je dotfiles.
+
+## Dotfiles
+
+Op de pagina Dotfiles kies je hoe je je persoonlijke instellingen beheert.
+
+| Keuze | Wat er gebeurt |
+|---|---|
+| Home Manager | Voegt Home Manager toe aan de flake (de tak volgt je nixpkgs-tak) en schrijft `home.nix` en `home-custom.nix`. Met een git-adres komt je repo als `dotfiles` beschikbaar in `home.nix`. Vereist flake. |
+| chezmoi, yadm, GNU Stow | Installeert de tool en git. Na het toepassen haal je je repo zelf binnen; de exacte opdracht staat in de uitleg na het uitschrijven. |
+
+Home Manager geeft bestaande bestanden die in de weg zitten de extensie `.backup`,
+zodat de eerste `switch` niet vastloopt op je oude dotfiles.
+
+## AI-agents
+
+Op de pagina AI-agents kies je terminalagents: Claude Code, OpenAI Codex CLI, Gemini CLI,
+opencode, Aider en Goose. Daarnaast staan er Node.js en uv, omdat veel MCP-servers
+met `npx` of `uvx` draaien. Claude Code is niet-vrije software, dus
+`allowUnfree` gaat dan vanzelf aan. Je kunt ook Ollama aanzetten voor lokale modellen,
+met Open WebUI als chatscherm in de browser.
+
+Inloggen en API-sleutels regel je zelf; de configurator slaat die nergens op.
+
 ## Ontwerpkeuzes
 
 - **Eenrichtingsverkeer.** De GUI schrijft; ze leest geen handmatig aangepaste
@@ -66,7 +102,9 @@ flakes zien alleen bestanden die git kent.
   daarvoor "Controleer" op NixOS en meld wat niet klopt.
 - Alleen één hoofdgebruiker in de GUI; meer gebruikers kan via `extra_users` in het JSON-bestand.
 - Interface en teksten zijn Nederlands; vertalen kan later via gettext.
-- Nog niet ingebouwd: home-manager, partitioneren, een knop die zelf `switch` uitvoert.
+- Home Manager geldt alleen voor de hoofdgebruiker.
+- Ollama gebruikt de standaardinstelling van nixpkgs. Wil je GPU-versnelling (CUDA of ROCm), zet dat dan in `custom.nix`.
+- Nog niet ingebouwd: partitioneren, een knop die zelf `switch` uitvoert.
 
 ## Tests
 

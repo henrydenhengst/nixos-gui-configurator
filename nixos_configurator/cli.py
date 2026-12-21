@@ -14,6 +14,7 @@ from .generator import (
     apply_command,
     generate,
     merge_defaults,
+    next_steps,
     unknown_keys,
     write_files,
 )
@@ -80,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
         report = write_files(files, out, prefs)
         print(report.summary())
         print(f"\nToepassen met:\n  {apply_command(out, prefs)}")
+        steps = next_steps(prefs)
+        if steps:
+            print("\nDaarna:")
+            for step in steps:
+                print(f"  - {step}")
         return 0
     except PrefsError as exc:
         print("De voorkeuren zijn niet geldig:", file=sys.stderr)

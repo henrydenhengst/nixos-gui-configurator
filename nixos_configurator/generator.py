@@ -18,7 +18,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .options import ALL_FIELDS, CATALOG, FIELDS_BY_KEY, SHELLS, default_prefs, pkg_key
+from .options import ALL_FIELDS, CATALOG, FIELDS_BY_KEY, SHELLS, TILING, default_prefs, pkg_key
 
 MARKER = "Gegenereerd door nixos-configurator"
 HEADER = (
@@ -36,6 +36,8 @@ _BRANCH = re.compile(r"^[A-Za-z0-9._-]+$")
 _VARIANT = re.compile(r"^[A-Za-z0-9_-]*$")
 _GRUB_DEV = re.compile(r"^/dev/[A-Za-z0-9/_-]+$")
 _ATTR = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*(\.[A-Za-z_][A-Za-z0-9_'-]*)*$")
+_REPO = re.compile(r"^(https://|ssh://git@|git@)[A-Za-z0-9._~%+@:/-]+$")
+_HM_BRANCH = re.compile(r"^nixos-(\d{2}\.\d{2})$")
 _NIX_KEYWORDS = {"if", "then", "else", "let", "in", "with", "rec", "inherit", "assert", "or"}
 
 
@@ -120,6 +122,14 @@ def validate(p: dict) -> list[str]:
         errors.append("Nixpkgs-tak: ongeldige naam, bv. nixos-26.05")
     if not p["output_dir"].strip():
         errors.append("Uitvoermap: mag niet leeg zijn")
+    repo = p["dotfiles_repo"].strip()
+    if repo and not _REPO.match(repo):
+        errors.append("Git-adres van je dotfiles: verwacht https://..., git@host:pad of ssh://git@host/pad")
+    if p["dotfiles_tool"] == "home-manager":
+        if not p["flake"]:
+            errors.append("Home Manager: zet \"Flake gebruiken\" aan (bij Nix en uitvoer); zo koppelen we Home Manager vast aan jouw nixpkgs")
+        elif home_manager_branch(p) is None:
+            errors.append("Home Manager: kon geen bijpassende tak afleiden uit de nixpkgs-tak; gebruik nixos-XX.YY of nixos-unstable")
 
     for name in parse_extra_packages(p["extra_packages"]):
         if not _ATTR.match(name) or name.split(".")[0] in _NIX_KEYWORDS:
@@ -194,8 +204,9 @@ def nlist(items: list[str]) -> str:
 class Module:
     """Bouwt één .nix-bestand op uit secties met een commentaarkop."""
 
-    def __init__(self) -> None:
+    def __init__(self, extra_args: tuple[str, ...] = ()) -> None:
         self.sections: list[tuple[str, list[str]]] = []
+        self.extra_args = extra_args
 
     def add(self, comment: str, *lines: str | None) -> None:
         kept = [ln for ln in lines if ln is not None]
@@ -217,7 +228,8 @@ class Module:
                     if re.search(r"\bpkgs\b", sub):
                         uses_pkgs = True
             blocks.append("\n".join(block))
-        args = "{ pkgs, ... }:" if uses_pkgs else "{ ... }:"
+        names = (["pkgs"] if uses_pkgs else []) + list(self.extra_args)
+        args = "{ " + ", ".join(names + ["..."]) + " }:"
         body = "\n\n".join(blocks)
         return f"{HEADER}\n{args}\n{{\n{body}\n}}\n"
 
@@ -344,9 +356,54 @@ def _desktop(p: dict) -> Module:
             "services.displayManager.sddm.enable = true;",
             "services.displayManager.sddm.wayland.enable = true;",
         )
+        if p["hypr_uwsm"]:
+            m.add("Hyprland als systemd-sessie (UWSM)", "programs.hyprland.withUWSM = true;")
+        if p["hypr_lock"]:
+            m.add("Schermvergrendeling", "programs.hyprlock.enable = true;")
+    elif d == "niri":
         m.add(
-            "Terminal (de standaardconfig van Hyprland verwacht kitty)",
-            "environment.systemPackages = [ pkgs.kitty ];",
+            "Bureaublad: niri",
+            "programs.niri.enable = true;",
+            "services.displayManager.sddm.enable = true;",
+            "services.displayManager.sddm.wayland.enable = true;",
+        )
+        if p["niri_lock"]:
+            m.add(
+                "Schermvergrendeling (swaylock moet het wachtwoord kunnen controleren)",
+                "security.pam.services.swaylock = { };",
+            )
+
+    if d in TILING:
+        # Eén lijst: Nix staat maar één keer environment.systemPackages per bestand toe.
+        pkgs_list: list[tuple[str, str]] = []  # (commentaar, pakketnaam)
+        if d == "hyprland":
+            pkgs_list.append(("Terminal (de standaardconfig van Hyprland verwacht kitty)", "kitty"))
+        else:
+            pkgs_list.append(("Terminal (de standaardconfig van niri verwacht alacritty)", "alacritty"))
+            if p["niri_xwayland"]:
+                pkgs_list.append(("X11-programma's onder niri", "xwayland-satellite"))
+            if p["niri_lock"]:
+                pkgs_list.append(("Schermvergrendeling", "swaylock"))
+        for key, name, what in (
+            ("wm_bar", "waybar", "Statusbalk"),
+            ("wm_launcher", "fuzzel", "Programmastarter"),
+            ("wm_notifications", "mako", "Meldingen"),
+            ("wm_screenshots", "grim", "Schermafdrukken"),
+            ("wm_screenshots", "slurp", ""),
+            ("wm_clipboard", "wl-clipboard", "Klembord voor de terminal"),
+        ):
+            if p[key]:
+                pkgs_list.append((what, name))
+        lines: list[str] = []
+        for comment, name in pkgs_list:
+            if comment:
+                if lines:
+                    lines.append("")
+                lines.append(f"  # {comment}")
+            lines.append(f"  {name}")
+        m.add(
+            "Programma's voor het tegelende bureaublad",
+            "environment.systemPackages = with pkgs; [\n" + "\n".join(lines) + "\n];",
         )
     return m
 
@@ -488,6 +545,10 @@ def _services(p: dict) -> Module:
             "virtualisation.libvirtd.enable = true;",
             "programs.virt-manager.enable = true;",
         )
+    if p["ollama"]:
+        m.add("Ollama (lokale taalmodellen)", "services.ollama.enable = true;")
+        if p["open_webui"]:
+            m.add("Open WebUI (op http://localhost:8080)", "services.open-webui.enable = true;")
     return m
 
 
@@ -516,6 +577,89 @@ def _nix(p: dict) -> Module:
     return m
 
 
+def home_manager_branch(p: dict) -> str | None:
+    """Welke Home Manager-tak hoort bij de nixpkgs-tak?"""
+    branch = p["nixpkgs_branch"]
+    if branch == "nixos-unstable":
+        return "master"
+    found = _HM_BRANCH.match(branch)
+    return f"release-{found.group(1)}" if found else None
+
+
+def repo_flake_url(repo: str) -> str:
+    """Git-adres omzetten naar een flake-invoer (git+https://... of git+ssh://...)."""
+    if repo.startswith("git@"):
+        host, _sep, path = repo[len("git@"):].partition(":")
+        return f"git+ssh://git@{host}/{path}"
+    return f"git+{repo}"
+
+
+DOTFILE_PACKAGES = {"chezmoi": "chezmoi", "yadm": "yadm", "stow": "stow"}
+
+
+def _dotfiles(p: dict) -> Module:
+    tool = p["dotfiles_tool"]
+    repo = p["dotfiles_repo"].strip()
+    m = Module(extra_args=("dotfiles",) if tool == "home-manager" and repo else ())
+    if tool == "home-manager":
+        lines = [
+            "home-manager.useGlobalPkgs = true;",
+            "home-manager.useUserPackages = true;",
+            "# Bestanden die al bestaan en in de weg zitten krijgen de extensie .backup",
+            'home-manager.backupFileExtension = "backup";',
+            f"home-manager.users.{nstr(p['user_name'])} = import ../home.nix;",
+        ]
+        if repo:
+            lines.append("home-manager.extraSpecialArgs = { inherit dotfiles; };")
+        m.add("Home Manager (beheert je persoonlijke instellingen)", *lines)
+    elif tool in DOTFILE_PACKAGES:
+        m.add(
+            f"Dotfiles beheren met {tool} (de eerste keer binnenhalen staat in de uitleg na het uitschrijven)",
+            f"environment.systemPackages = with pkgs; [ git {DOTFILE_PACKAGES[tool]} ];",
+        )
+    return m
+
+
+def _home(p: dict) -> str:
+    repo = p["dotfiles_repo"].strip()
+    args = "{ dotfiles, ... }:" if repo else "{ ... }:"
+    example = ""
+    if repo:
+        example = (
+            "\n"
+            "  # Je dotfiles-repo is beschikbaar als `dotfiles` (een map, zoals hij bij het bouwen was).\n"
+            "  # Koppel bestanden bijvoorbeeld zo; pas de namen aan aan jouw repo:\n"
+            "  #\n"
+            '  #   xdg.configFile."hypr".source = dotfiles + "/hypr";\n'
+            '  #   home.file.".zshrc".source = dotfiles + "/zshrc";\n'
+        )
+    header = HEADER.replace("custom.nix", "home-custom.nix")
+    return (
+        f"{header}\n"
+        f"{args}\n"
+        "{\n"
+        "  # Eigen Home Manager-aanpassingen horen in home-custom.nix.\n"
+        "  imports = [ ./home-custom.nix ];\n"
+        "\n"
+        f"  home.stateVersion = {nstr(p['state_version'])};\n"
+        f"{example}"
+        "}\n"
+    )
+
+
+HOME_CUSTOM_TEMPLATE = """\
+# Hier staan jouw eigen Home Manager-aanpassingen. nixos-configurator schrijft
+# dit bestand nooit over. Bijvoorbeeld:
+#
+#   programs.git.enable = true;
+#   programs.git.settings.user.name = "Jan Jansen";
+
+{ pkgs, ... }:
+{
+}
+"""
+
+
 MODULES = (
     ("boot", _boot),
     ("locale", _locale),
@@ -525,6 +669,7 @@ MODULES = (
     ("users", _users),
     ("packages", _packages),
     ("services", _services),
+    ("dotfiles", _dotfiles),
     ("nix", _nix),
 )
 
@@ -562,16 +707,45 @@ def _configuration(p: dict, module_names: list[str]) -> str:
 
 
 def _flake(p: dict) -> str:
+    hm = p["dotfiles_tool"] == "home-manager"
+    repo = p["dotfiles_repo"].strip() if hm else ""
+    inputs = f'  inputs.nixpkgs.url = "github:NixOS/nixpkgs/{p["nixpkgs_branch"]}";\n'
+    args = ["nixpkgs"]
+    if hm:
+        args.append("home-manager")
+        inputs += (
+            "\n"
+            "  inputs.home-manager = {\n"
+            f'    url = "github:nix-community/home-manager/{home_manager_branch(p)}";\n'
+            '    inputs.nixpkgs.follows = "nixpkgs";\n'
+            "  };\n"
+        )
+    if repo:
+        args.append("dotfiles")
+        inputs += (
+            "\n"
+            "  # Je dotfiles; geen flake, alleen de bestanden zelf.\n"
+            "  inputs.dotfiles = {\n"
+            f"    url = {nstr(repo_flake_url(repo))};\n"
+            "    flake = false;\n"
+            "  };\n"
+        )
+    if hm:
+        modules = "      modules = [\n        ./configuration.nix\n        home-manager.nixosModules.home-manager\n      ];\n"
+    else:
+        modules = "      modules = [ ./configuration.nix ];\n"
+    special = "      specialArgs = { inherit dotfiles; };\n" if repo else ""
     return (
         f"{HEADER}\n"
         "{\n"
         f'  description = "NixOS-configuratie voor {p["hostname"]}";\n'
         "\n"
-        f'  inputs.nixpkgs.url = "github:NixOS/nixpkgs/{p["nixpkgs_branch"]}";\n'
+        f"{inputs}"
         "\n"
-        "  outputs = { nixpkgs, ... }: {\n"
+        f"  outputs = {{ {', '.join(args)}, ... }}: {{\n"
         f"    nixosConfigurations.{nstr(p['hostname'])} = nixpkgs.lib.nixosSystem {{\n"
-        "      modules = [ ./configuration.nix ];\n"
+        f"{special}"
+        f"{modules}"
         "    };\n"
         "  };\n"
         "}\n"
@@ -600,7 +774,36 @@ def generate(prefs: dict | None) -> list[GeneratedFile]:
     files.append(GeneratedFile("configuration.nix", _configuration(p, names)))
     files.extend(module_files)
     files.append(GeneratedFile("custom.nix", CUSTOM_TEMPLATE, managed=False))
+    if p["dotfiles_tool"] == "home-manager":
+        files.append(GeneratedFile("home.nix", _home(p)))
+        files.append(GeneratedFile("home-custom.nix", HOME_CUSTOM_TEMPLATE, managed=False))
     return files
+
+
+def next_steps(prefs: dict | None) -> list[str]:
+    """Wat je zelf nog doet nadat de configuratie is toegepast."""
+    p = merge_defaults(prefs)
+    steps: list[str] = []
+    tool = p["dotfiles_tool"]
+    repo = p["dotfiles_repo"].strip()
+    url = shlex.quote(repo) if repo else "<git-adres>"
+    if tool == "chezmoi":
+        steps.append(f"Dotfiles binnenhalen (als jij, niet als root): chezmoi init --apply {url}")
+    elif tool == "yadm":
+        steps.append(f"Dotfiles binnenhalen (als jij, niet als root): yadm clone {url}")
+    elif tool == "stow":
+        steps.append(
+            f"Dotfiles binnenhalen (als jij, niet als root): git clone {url} ~/dotfiles && cd ~/dotfiles && stow */"
+        )
+    elif tool == "home-manager":
+        steps.append("Home Manager past je dotfiles toe bij het toepassen; eigen aanpassingen zet je in home-custom.nix.")
+        if not repo:
+            steps.append("Wil je later een dotfiles-repo koppelen? Vul het git-adres in en schrijf opnieuw uit.")
+    if p["ollama"]:
+        steps.append("Taalmodel ophalen, bv.: ollama pull llama3.2")
+    if p["pkg.claude-code"]:
+        steps.append("Claude Code: start met 'claude' en log eenmalig in.")
+    return steps
 
 
 @dataclass

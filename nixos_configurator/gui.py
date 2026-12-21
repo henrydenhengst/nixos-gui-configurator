@@ -19,8 +19,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from .check import run_checks  # noqa: E402
-from .generator import PrefsError, apply_command, generate, merge_defaults, write_files  # noqa: E402
-from .options import SCHEMA  # noqa: E402
+from .generator import PrefsError, apply_command, generate, merge_defaults, next_steps, write_files  # noqa: E402
+from .options import SCHEMA, is_visible  # noqa: E402
 
 CONFIG_FILE = Path(GLib.get_user_config_dir()) / "nixos-configurator" / "preferences.json"
 
@@ -177,8 +177,7 @@ class Window(Adw.ApplicationWindow):
         for group in SCHEMA:
             for f in group.fields:
                 if f.visible_if:
-                    other, needed = f.visible_if
-                    self.rows[f.key].set_visible(self.prefs.get(other) == needed)
+                    self.rows[f.key].set_visible(is_visible(f, self.prefs))
 
     def refresh_preview(self) -> bool:
         self._refresh_id = 0
@@ -242,9 +241,11 @@ class Window(Adw.ApplicationWindow):
         save_prefs(self.prefs)
         command = apply_command(out, self.prefs)
         self.get_clipboard().set(command)
+        steps = next_steps(self.prefs)
+        after = "\n\nDaarna:\n" + "\n".join(f"- {t}" for t in steps) if steps else ""
         self.alert(
             "Uitgeschreven",
-            f"{report.summary()}\n\nToepassen met (staat op je klembord):\n{command}\n\n"
+            f"{report.summary()}\n\nToepassen met (staat op je klembord):\n{command}{after}\n\n"
             "Tip: draai eerst 'Controleer' als je dat nog niet deed.",
         )
 

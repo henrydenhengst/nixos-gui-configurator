@@ -14,6 +14,7 @@ from nixos_configurator.generator import (  # noqa: E402
     apply_command,
     generate,
     merge_defaults,
+    next_steps,
     write_files,
 )
 from nixos_configurator.options import ALL_FIELDS, CATALOG, pkg_key  # noqa: E402
@@ -55,6 +56,8 @@ class SyntaxTests(unittest.TestCase):
         prefs.update(
             gpu="nvidia",
             desktop="hyprland",
+            dotfiles_tool="home-manager",
+            dotfiles_repo="https://github.com/jij/dotfiles",
             bootloader="grub-bios",
             user_shell="zsh",
             regional_locale="en_GB.UTF-8",
@@ -65,6 +68,20 @@ class SyntaxTests(unittest.TestCase):
 
     def test_flake_off(self):
         self.assert_parses({"flake": False})
+
+    def test_niri_with_everything(self):
+        prefs = {f.key: True for f in ALL_FIELDS if f.kind == "bool"}
+        prefs.update(desktop="niri", dotfiles_tool="home-manager", dotfiles_repo="git@github.com:jij/dotfiles.git")
+        self.assert_parses(prefs)
+
+    def test_each_dotfile_tool_with_and_without_repo(self):
+        for tool in ("none", "home-manager", "chezmoi", "yadm", "stow"):
+            for repo in ("", "https://codeberg.org/jij/dotfiles.git"):
+                with self.subTest(tool=tool, repo=repo):
+                    self.assert_parses({"dotfiles_tool": tool, "dotfiles_repo": repo})
+
+    def test_home_manager_on_unstable(self):
+        self.assert_parses({"dotfiles_tool": "home-manager", "nixpkgs_branch": "nixos-unstable"})
 
     def test_nasty_free_text_is_escaped_and_parses(self):
         nasty = 'Jan "de" ${builtins.readFile "/etc/shadow"} \\ \n regel'
@@ -123,6 +140,101 @@ class ContentTests(unittest.TestCase):
         )
         self.assertIn("-I", apply_command(Path("/c"), {"flake": False}))
 
+    def test_one_system_packages_per_module(self):
+        # Nix weigert dubbele attributen in één bestand.
+        for desktop in ("hyprland", "niri"):
+            for name, text in files_dict({"desktop": desktop}).items():
+                with self.subTest(desktop=desktop, file=name):
+                    self.assertLessEqual(text.count("environment.systemPackages ="), 1)
+
+    def test_niri(self):
+        nix = files_dict({"desktop": "niri"})["modules/desktop.nix"]
+        for needle in ("programs.niri.enable = true;", "alacritty", "xwayland-satellite", "waybar", "fuzzel", "swaylock"):
+            self.assertIn(needle, nix)
+        self.assertNotIn("kitty", nix)
+
+    def test_hyprland_extras(self):
+        nix = files_dict({"desktop": "hyprland", "hypr_uwsm": True})["modules/desktop.nix"]
+        for needle in ("programs.hyprland.withUWSM = true;", "programs.hyprlock.enable = true;", "kitty", "waybar"):
+            self.assertIn(needle, nix)
+        plain = files_dict({"desktop": "hyprland"})["modules/desktop.nix"]
+        self.assertNotIn("withUWSM", plain)
+
+    def test_wm_switches_turn_things_off(self):
+        off = {k: False for k in ("wm_bar", "wm_launcher", "wm_notifications", "wm_screenshots", "wm_clipboard")}
+        nix = files_dict({"desktop": "niri", **off})["modules/desktop.nix"]
+        for gone in ("waybar", "fuzzel", "mako", "grim", "wl-clipboard"):
+            self.assertNotIn(gone, nix)
+
+    def test_wm_options_ignored_for_other_desktops(self):
+        nix = files_dict({"desktop": "gnome"})["modules/desktop.nix"]
+        self.assertNotIn("waybar", nix)
+
+    def test_home_manager_files(self):
+        files = files_dict({"dotfiles_tool": "home-manager", "hostname": "pc", "user_name": "jan"})
+        self.assertIn("home-manager.nixosModules.home-manager", files["flake.nix"])
+        self.assertIn("release-26.05", files["flake.nix"])
+        self.assertNotIn("dotfiles", files["flake.nix"])
+        self.assertIn('home-manager.users."jan" = import ../home.nix;', files["modules/dotfiles.nix"])
+        self.assertIn("./modules/dotfiles.nix", files["configuration.nix"])
+        self.assertIn("home.stateVersion", files["home.nix"])
+        self.assertIn("home-custom.nix", files["home.nix"])
+        self.assertIn("home-custom.nix", files)
+
+    def test_home_manager_with_repo(self):
+        files = files_dict({"dotfiles_tool": "home-manager", "dotfiles_repo": "git@github.com:jij/dotfiles.git"})
+        self.assertIn('url = "git+ssh://git@github.com/jij/dotfiles.git";', files["flake.nix"])
+        self.assertIn("flake = false;", files["flake.nix"])
+        self.assertIn("specialArgs = { inherit dotfiles; };", files["flake.nix"])
+        self.assertIn("{ dotfiles, ... }:", files["modules/dotfiles.nix"])
+        self.assertIn("{ dotfiles, ... }:", files["home.nix"])
+
+    def test_home_manager_branch_follows_nixpkgs(self):
+        unstable = files_dict({"dotfiles_tool": "home-manager", "nixpkgs_branch": "nixos-unstable"})["flake.nix"]
+        self.assertIn("home-manager/master", unstable)
+        older = files_dict({"dotfiles_tool": "home-manager", "nixpkgs_branch": "nixos-25.11"})["flake.nix"]
+        self.assertIn("home-manager/release-25.11", older)
+
+    def test_no_home_files_without_home_manager(self):
+        for tool in ("none", "chezmoi", "yadm", "stow"):
+            files = files_dict({"dotfiles_tool": tool})
+            self.assertNotIn("home.nix", files)
+            self.assertNotIn("home-manager", files["flake.nix"])
+
+    def test_dotfile_tools_install_package_and_explain_first_run(self):
+        for tool, command in (("chezmoi", "chezmoi init --apply"), ("yadm", "yadm clone"), ("stow", "stow */")):
+            files = files_dict({"dotfiles_tool": tool})
+            self.assertIn(f" {tool}", files["modules/dotfiles.nix"])
+            steps = " ".join(next_steps({"dotfiles_tool": tool, "dotfiles_repo": "https://x.org/a/b"}))
+            self.assertIn(command, steps)
+            self.assertIn("https://x.org/a/b", steps)
+
+    def test_next_steps_empty_by_default(self):
+        self.assertEqual(next_steps({}), [])
+
+    def test_ai_agents_land_in_packages(self):
+        prefs = {"pkg.claude-code": True, "pkg.codex": True, "pkg.nodejs": True, "pkg.uv": True}
+        files = files_dict(prefs)
+        for name in ("claude-code", "codex", "nodejs", "uv"):
+            self.assertIn(f"  {name}\n", files["modules/packages.nix"])
+        self.assertIn("claude-code", files["modules/nix.nix"])  # niet-vrij: allowUnfree gaat vanzelf aan
+        self.assertIn("allowUnfree = true", files["modules/nix.nix"])
+        self.assertTrue(any("claude" in step for step in next_steps(prefs)))
+
+    def test_free_agents_do_not_need_unfree(self):
+        nix = files_dict({"pkg.codex": True, "pkg.gemini-cli": True}).get("modules/nix.nix", "")
+        self.assertNotIn("allowUnfree", nix)
+
+    def test_ollama_and_open_webui(self):
+        both = files_dict({"ollama": True, "open_webui": True})["modules/services.nix"]
+        self.assertIn("services.ollama.enable = true;", both)
+        self.assertIn("services.open-webui.enable = true;", both)
+        only = files_dict({"ollama": True})["modules/services.nix"]
+        self.assertNotIn("open-webui", only)
+        orphan = files_dict({"open_webui": True}).get("modules/services.nix", "")
+        self.assertNotIn("open-webui", orphan)
+        self.assertTrue(any("ollama pull" in step for step in next_steps({"ollama": True})))
+
     def test_every_catalog_package_has_a_switch(self):
         keys = {f.key for f in ALL_FIELDS}
         for _c, pkgs in CATALOG:
@@ -159,6 +271,19 @@ class ValidationTests(unittest.TestCase):
     def test_branch_and_version(self):
         self.assert_rejected({"nixpkgs_branch": "x\"y"}, "Nixpkgs-tak")
         self.assert_rejected({"state_version": "abc"}, "Installatieversie")
+
+    def test_dotfiles_repo(self):
+        for bad in ('https://x.org/a"; evil', "https://x.org/a b", "ftp://x.org/a", "https://x.org/$(id)", "-x"):
+            with self.subTest(repo=bad):
+                self.assert_rejected({"dotfiles_tool": "chezmoi", "dotfiles_repo": bad}, "Git-adres")
+
+    def test_home_manager_needs_flake(self):
+        self.assert_rejected({"dotfiles_tool": "home-manager", "flake": False}, "Home Manager")
+
+    def test_home_manager_needs_known_branch(self):
+        self.assert_rejected({"dotfiles_tool": "home-manager", "nixpkgs_branch": "mijn-tak"}, "bijpassende tak")
+        # zonder Home Manager is elke tak goed
+        generate({"nixpkgs_branch": "mijn-tak"})
 
     def test_unknown_keys_are_ignored_by_merge(self):
         self.assertNotIn("bogus", merge_defaults({"bogus": 1}))
