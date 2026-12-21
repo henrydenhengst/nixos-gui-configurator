@@ -1,0 +1,683 @@
+"""Zet voorkeuren om in een nette, modulaire NixOS-configuratie.
+
+Uitvoer:
+
+    flake.nix                (alleen in flake-modus)
+    configuration.nix        (alleen imports + stateVersion)
+    modules/*.nix            (één bestand per onderwerp, alleen als er iets in staat)
+    custom.nix               (van de gebruiker; wordt nooit overschreven)
+    hardware-configuration.nix (blijft ongemoeid; wordt gekopieerd als die ontbreekt)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .options import ALL_FIELDS, CATALOG, FIELDS_BY_KEY, SHELLS, default_prefs, pkg_key
+
+MARKER = "Gegenereerd door nixos-configurator"
+HEADER = (
+    f"# {MARKER}. NIET met de hand bewerken:\n"
+    "# wijzigingen gaan verloren bij het volgende uitschrijven.\n"
+    "# Eigen aanpassingen horen in custom.nix.\n"
+)
+MANIFEST = ".nixos-configurator.json"
+
+_HOST = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_TZ = re.compile(r"^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$")
+_VERSION = re.compile(r"^\d{2}\.\d{2}$")
+_BRANCH = re.compile(r"^[A-Za-z0-9._-]+$")
+_VARIANT = re.compile(r"^[A-Za-z0-9_-]*$")
+_GRUB_DEV = re.compile(r"^/dev/[A-Za-z0-9/_-]+$")
+_ATTR = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*(\.[A-Za-z_][A-Za-z0-9_'-]*)*$")
+_NIX_KEYWORDS = {"if", "then", "else", "let", "in", "with", "rec", "inherit", "assert", "or"}
+
+
+class PrefsError(Exception):
+    def __init__(self, errors: list[str]):
+        super().__init__("; ".join(errors))
+        self.errors = errors
+
+
+@dataclass
+class GeneratedFile:
+    path: str
+    content: str
+    managed: bool = True  # False: alleen aanmaken als het nog niet bestaat
+
+
+# ---------------------------------------------------------------- voorkeuren
+
+
+def merge_defaults(prefs: dict | None) -> dict:
+    """Defaults, overschreven met de bekende sleutels uit prefs."""
+    merged = default_prefs()
+    for key, value in (prefs or {}).items():
+        if key in FIELDS_BY_KEY or key == "extra_users":
+            merged[key] = value
+    return merged
+
+
+def unknown_keys(prefs: dict) -> list[str]:
+    return sorted(k for k in prefs if k not in FIELDS_BY_KEY and k != "extra_users")
+
+
+def parse_extra_packages(text: str) -> list[str]:
+    seen: list[str] = []
+    for name in re.split(r"[\s,]+", text.strip()):
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def selected_packages(p: dict) -> list[tuple[str, list]]:
+    """[(categorie, [Package, ...])] met alleen aangevinkte pakketten."""
+    out = []
+    for category, packages in CATALOG:
+        chosen = [pk for pk in packages if p.get(pkg_key(pk.attr))]
+        if chosen:
+            out.append((category, chosen))
+    return out
+
+
+def unfree_reasons(p: dict) -> list[str]:
+    reasons = [pk.attr for _c, pkgs in selected_packages(p) for pk in pkgs if pk.unfree]
+    if p["gpu"] == "nvidia":
+        reasons.append("NVIDIA-driver")
+    return reasons
+
+
+def validate(p: dict) -> list[str]:
+    errors: list[str] = []
+    for f in ALL_FIELDS:
+        v = p.get(f.key)
+        if f.kind == "bool" and not isinstance(v, bool):
+            errors.append(f"{f.label}: moet aan of uit zijn")
+        elif f.kind == "text" and not isinstance(v, str):
+            errors.append(f"{f.label}: moet tekst zijn")
+        elif f.kind == "choice" and v not in [c[0] for c in f.choices]:
+            errors.append(f"{f.label}: onbekende keuze {v!r}")
+    if errors:
+        return errors
+
+    if not _HOST.match(p["hostname"]):
+        errors.append("Computernaam: alleen letters, cijfers en streepjes (niet beginnen of eindigen met een streepje)")
+    if not _TZ.match(p["timezone"]):
+        errors.append("Tijdzone: ongeldige naam, bv. Europe/Amsterdam")
+    if not _VERSION.match(p["state_version"]):
+        errors.append("Installatieversie: verwacht iets als 26.05")
+    if not _VARIANT.match(p["keyboard_variant"]):
+        errors.append("Toetsenbordvariant: alleen letters, cijfers, _ en -")
+    if p["bootloader"] == "grub-bios" and not _GRUB_DEV.match(p["grub_device"]):
+        errors.append("Schijf voor GRUB: verwacht iets als /dev/sda")
+    if p["flake"] and not _BRANCH.match(p["nixpkgs_branch"]):
+        errors.append("Nixpkgs-tak: ongeldige naam, bv. nixos-26.05")
+    if not p["output_dir"].strip():
+        errors.append("Uitvoermap: mag niet leeg zijn")
+
+    for name in parse_extra_packages(p["extra_packages"]):
+        if not _ATTR.match(name) or name.split(".")[0] in _NIX_KEYWORDS:
+            errors.append(f"Extra pakketten: {name!r} is geen geldige pakketnaam")
+
+    users = [
+        {
+            "name": p["user_name"],
+            "description": p["user_fullname"],
+            "admin": p["user_admin"],
+            "shell": p["user_shell"],
+        }
+    ]
+    extra = p.get("extra_users", [])
+    if not isinstance(extra, list):
+        errors.append("extra_users: moet een lijst zijn")
+    else:
+        for i, u in enumerate(extra, 1):
+            if not isinstance(u, dict) or "name" not in u:
+                errors.append(f"extra_users[{i}]: verwacht een object met minstens 'name'")
+                continue
+            users.append(
+                {
+                    "name": u["name"],
+                    "description": u.get("description", ""),
+                    "admin": u.get("admin", False),
+                    "shell": u.get("shell", "bash"),
+                }
+            )
+    shells = [s[0] for s in SHELLS]
+    names: list[str] = []
+    for u in users:
+        if not isinstance(u["name"], str) or not _USER.match(u["name"]):
+            errors.append(f"Gebruikersnaam {u['name']!r}: kleine letters, cijfers, _ en -; begin met een letter")
+        elif u["name"] in names:
+            errors.append(f"Gebruikersnaam {u['name']!r} komt dubbel voor")
+        else:
+            names.append(u["name"])
+        if not isinstance(u["description"], str):
+            errors.append(f"Volledige naam van {u['name']!r}: moet tekst zijn")
+        if not isinstance(u["admin"], bool):
+            errors.append(f"Beheerder voor {u['name']!r}: moet true of false zijn")
+        if u["shell"] not in shells:
+            errors.append(f"Shell voor {u['name']!r}: kies uit {', '.join(shells)}")
+    return errors
+
+
+# ------------------------------------------------------------ Nix-hulpjes
+
+
+def nstr(s: str) -> str:
+    """Een veilige Nix-string, ook bij aanhalingstekens, ${...} en regeleinden."""
+    s = (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("${", "\\${")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{s}"'
+
+
+def nbool(b: bool) -> str:
+    return "true" if b else "false"
+
+
+def nlist(items: list[str]) -> str:
+    return "[ " + " ".join(nstr(i) for i in items) + " ]" if items else "[ ]"
+
+
+class Module:
+    """Bouwt één .nix-bestand op uit secties met een commentaarkop."""
+
+    def __init__(self) -> None:
+        self.sections: list[tuple[str, list[str]]] = []
+
+    def add(self, comment: str, *lines: str | None) -> None:
+        kept = [ln for ln in lines if ln is not None]
+        if kept:
+            self.sections.append((comment, kept))
+
+    @property
+    def empty(self) -> bool:
+        return not self.sections
+
+    def render(self) -> str:
+        blocks = []
+        uses_pkgs = False
+        for comment, lines in self.sections:
+            block = [f"  # {comment}"]
+            for line in lines:
+                for sub in line.split("\n"):
+                    block.append(f"  {sub}" if sub else "")
+                    if re.search(r"\bpkgs\b", sub):
+                        uses_pkgs = True
+            blocks.append("\n".join(block))
+        args = "{ pkgs, ... }:" if uses_pkgs else "{ ... }:"
+        body = "\n\n".join(blocks)
+        return f"{HEADER}\n{args}\n{{\n{body}\n}}\n"
+
+
+# --------------------------------------------------------------- modules
+
+
+def _boot(p: dict) -> Module:
+    m = Module()
+    bl = p["bootloader"]
+    if bl == "systemd-boot":
+        m.add(
+            "Bootloader (UEFI)",
+            "boot.loader.systemd-boot.enable = true;",
+            "boot.loader.efi.canTouchEfiVariables = true;",
+            "# Bewaar maximaal 10 versies in het bootmenu (voorkomt een volle /boot)",
+            "boot.loader.systemd-boot.configurationLimit = 10;",
+        )
+    elif bl == "grub-efi":
+        m.add(
+            "Bootloader (GRUB, UEFI)",
+            "boot.loader.grub.enable = true;",
+            'boot.loader.grub.device = "nodev";',
+            "boot.loader.grub.efiSupport = true;",
+            "boot.loader.efi.canTouchEfiVariables = true;",
+            "boot.loader.grub.configurationLimit = 10;",
+        )
+    else:
+        m.add(
+            "Bootloader (GRUB, BIOS)",
+            "boot.loader.grub.enable = true;",
+            f"boot.loader.grub.device = {nstr(p['grub_device'])};",
+            "boot.loader.grub.configurationLimit = 10;",
+        )
+    if p["kernel"] == "latest":
+        m.add("Kernel: de nieuwste", "boot.kernelPackages = pkgs.linuxPackages_latest;")
+    elif p["kernel"] == "zen":
+        m.add("Kernel: Zen", "boot.kernelPackages = pkgs.linuxPackages_zen;")
+    if p["zram"]:
+        m.add("Swap in het werkgeheugen", "zramSwap.enable = true;")
+    return m
+
+
+def _locale(p: dict) -> Module:
+    m = Module()
+    m.add("Tijdzone", f"time.timeZone = {nstr(p['timezone'])};")
+    m.add("Taal", f"i18n.defaultLocale = {nstr(p['locale'])};")
+    reg = p["regional_locale"]
+    if reg and reg != p["locale"]:
+        keys = [
+            "LC_ADDRESS",
+            "LC_IDENTIFICATION",
+            "LC_MEASUREMENT",
+            "LC_MONETARY",
+            "LC_NAME",
+            "LC_NUMERIC",
+            "LC_PAPER",
+            "LC_TELEPHONE",
+            "LC_TIME",
+        ]
+        body = "\n".join(f"  {k} = {nstr(reg)};" for k in keys)
+        m.add("Datum, valuta en maten", f"i18n.extraLocaleSettings = {{\n{body}\n}};")
+    variant = (
+        f"services.xserver.xkb.variant = {nstr(p['keyboard_variant'])};"
+        if p["keyboard_variant"]
+        else None
+    )
+    m.add(
+        "Toetsenbord",
+        f"services.xserver.xkb.layout = {nstr(p['keyboard_layout'])};",
+        variant,
+        "# Gebruik dezelfde indeling op de console",
+        "console.useXkbConfig = true;",
+    )
+    return m
+
+
+def _network(p: dict) -> Module:
+    m = Module()
+    m.add("Computernaam", f"networking.hostName = {nstr(p['hostname'])};")
+    if p["networkmanager"]:
+        m.add("Netwerkbeheer (wifi en bekabeld)", "networking.networkmanager.enable = true;")
+    m.add("Firewall", f"networking.firewall.enable = {nbool(p['firewall'])};")
+    if p["ssh"]:
+        m.add("SSH-server", "services.openssh.enable = true;")
+    if p["tailscale"]:
+        m.add("Tailscale (VPN)", "services.tailscale.enable = true;")
+    return m
+
+
+def _desktop(p: dict) -> Module:
+    m = Module()
+    d = p["desktop"]
+    if d == "gnome":
+        m.add(
+            "Bureaublad: GNOME",
+            "services.displayManager.gdm.enable = true;",
+            "services.desktopManager.gnome.enable = true;",
+        )
+    elif d == "plasma":
+        m.add(
+            "Bureaublad: KDE Plasma",
+            "services.displayManager.sddm.enable = true;",
+            "services.displayManager.sddm.wayland.enable = true;",
+            "services.desktopManager.plasma6.enable = true;",
+        )
+    elif d in ("cinnamon", "xfce"):
+        m.add(
+            f"Bureaublad: {'Cinnamon' if d == 'cinnamon' else 'Xfce'}",
+            "services.xserver.enable = true;",
+            "services.xserver.displayManager.lightdm.enable = true;",
+            f"services.xserver.desktopManager.{d}.enable = true;",
+        )
+    elif d == "cosmic":
+        m.add(
+            "Bureaublad: COSMIC",
+            "services.displayManager.cosmic-greeter.enable = true;",
+            "services.desktopManager.cosmic.enable = true;",
+        )
+    elif d == "hyprland":
+        m.add(
+            "Bureaublad: Hyprland",
+            "programs.hyprland.enable = true;",
+            "services.displayManager.sddm.enable = true;",
+            "services.displayManager.sddm.wayland.enable = true;",
+        )
+        m.add(
+            "Terminal (de standaardconfig van Hyprland verwacht kitty)",
+            "environment.systemPackages = [ pkgs.kitty ];",
+        )
+    return m
+
+
+def _hardware(p: dict) -> Module:
+    m = Module()
+    if p["desktop"] != "none" or p["gpu"] != "auto":
+        m.add("Grafische stack (OpenGL/Vulkan)", "hardware.graphics.enable = true;")
+    if p["gpu"] == "nvidia":
+        m.add(
+            "NVIDIA-videokaart",
+            'services.xserver.videoDrivers = [ "nvidia" ];',
+            "hardware.nvidia = {\n"
+            "  modesetting.enable = true;\n"
+            f"  open = {nbool(p['nvidia_open'])};\n"
+            "  nvidiaSettings = true;\n"
+            "};",
+        )
+    elif p["gpu"] == "amd":
+        m.add("AMD-videokaart", 'services.xserver.videoDrivers = [ "amdgpu" ];')
+    if p["audio"]:
+        wine32 = p.get("pkg.steam")
+        m.add(
+            "Geluid via PipeWire",
+            "security.rtkit.enable = true;",
+            "services.pipewire = {\n"
+            "  enable = true;\n"
+            "  alsa.enable = true;\n"
+            + ("  alsa.support32Bit = true;\n" if wine32 else "")
+            + "  pulse.enable = true;\n"
+            "};",
+        )
+    if p["bluetooth"]:
+        m.add(
+            "Bluetooth",
+            "hardware.bluetooth.enable = true;",
+            "hardware.bluetooth.powerOnBoot = true;",
+        )
+    if p["printing"]:
+        m.add(
+            "Printers (inclusief ontdekken van netwerkprinters)",
+            "services.printing.enable = true;",
+            "services.avahi = {\n  enable = true;\n  nssmdns4 = true;\n  openFirewall = true;\n};",
+        )
+    return m
+
+
+def _all_users(p: dict) -> list[dict]:
+    users = [
+        {
+            "name": p["user_name"],
+            "description": p["user_fullname"],
+            "admin": p["user_admin"],
+            "shell": p["user_shell"],
+        }
+    ]
+    for u in p.get("extra_users", []):
+        users.append(
+            {
+                "name": u["name"],
+                "description": u.get("description", ""),
+                "admin": u.get("admin", False),
+                "shell": u.get("shell", "bash"),
+            }
+        )
+    return users
+
+
+def _users(p: dict) -> Module:
+    m = Module()
+    for u in _all_users(p):
+        groups = []
+        if u["admin"]:
+            groups.append("wheel")
+        if p["networkmanager"]:
+            groups.append("networkmanager")
+        if p["docker"]:
+            groups.append("docker")
+        if p["libvirt"]:
+            groups.append("libvirtd")
+        lines = ["isNormalUser = true;"]
+        if u["description"]:
+            lines.append(f"description = {nstr(u['description'])};")
+        lines.append(f"extraGroups = {nlist(groups)};")
+        if u["shell"] != "bash":
+            lines.append(f"shell = pkgs.{u['shell']};")
+        body = "\n".join(f"  {ln}" for ln in lines)
+        m.add(
+            f"Gebruiker {u['name']} (wachtwoord instellen met: sudo passwd {u['name']})",
+            f'users.users.{nstr(u["name"])} = {{\n{body}\n}};',
+        )
+    for shell in ("zsh", "fish"):
+        if any(u["shell"] == shell for u in _all_users(p)):
+            m.add(f"{shell} als login-shell mogelijk maken", f"programs.{shell}.enable = true;")
+    return m
+
+
+def _packages(p: dict) -> Module:
+    m = Module()
+    system_lines: list[str] = []
+    programs: list[str] = []
+    for category, packages in selected_packages(p):
+        names = []
+        for pk in packages:
+            if pk.program:
+                programs.append(f"programs.{pk.program}.enable = true;")
+            else:
+                names.append(pk.attr)
+        if names:
+            if system_lines:
+                system_lines.append("")
+            system_lines.append(f"  # {category}")
+            system_lines.extend(f"  {n}" for n in names)
+    extra = parse_extra_packages(p["extra_packages"])
+    if extra:
+        if system_lines:
+            system_lines.append("")
+        system_lines.append("  # Extra pakketten")
+        system_lines.extend(f"  {n}" for n in extra)
+    if system_lines:
+        m.add(
+            "Programma's voor alle gebruikers",
+            "environment.systemPackages = with pkgs; [\n" + "\n".join(system_lines) + "\n];",
+        )
+    if programs:
+        m.add("Programma's met eigen NixOS-module", *programs)
+    return m
+
+
+def _services(p: dict) -> Module:
+    m = Module()
+    if p["docker"]:
+        m.add("Docker", "virtualisation.docker.enable = true;")
+    if p["flatpak"]:
+        m.add("Flatpak (voeg Flathub daarna toe met `flatpak remote-add`)", "services.flatpak.enable = true;")
+    if p["libvirt"]:
+        m.add(
+            "Virtuele machines",
+            "virtualisation.libvirtd.enable = true;",
+            "programs.virt-manager.enable = true;",
+        )
+    return m
+
+
+def _nix(p: dict) -> Module:
+    m = Module()
+    if p["flake"]:
+        m.add(
+            "Flakes en het nieuwe nix-commando",
+            'nix.settings.experimental-features = [ "nix-command" "flakes" ];',
+        )
+    reasons = unfree_reasons(p)
+    if p["allow_unfree"] or reasons:
+        why = f" (nodig voor: {', '.join(reasons)})" if reasons else ""
+        m.add(f"Niet-vrije software toestaan{why}", "nixpkgs.config.allowUnfree = true;")
+    if p["auto_gc"]:
+        m.add(
+            "Wekelijks oude versies opruimen",
+            "nix.gc = {\n"
+            "  automatic = true;\n"
+            '  dates = "weekly";\n'
+            '  options = "--delete-older-than 14d";\n'
+            "};",
+        )
+    if p["optimise_store"]:
+        m.add("Dubbele bestanden in de Nix-opslag samenvoegen", "nix.optimise.automatic = true;")
+    return m
+
+
+MODULES = (
+    ("boot", _boot),
+    ("locale", _locale),
+    ("network", _network),
+    ("desktop", _desktop),
+    ("hardware", _hardware),
+    ("users", _users),
+    ("packages", _packages),
+    ("services", _services),
+    ("nix", _nix),
+)
+
+CUSTOM_TEMPLATE = """\
+# Hier staan jouw eigen aanpassingen. nixos-configurator schrijft dit bestand
+# nooit over. Alles wat de configurator niet kent, zet je hier neer. Bijvoorbeeld:
+#
+#   services.mullvad-vpn.enable = true;
+#   environment.sessionVariables.EDITOR = "nvim";
+
+{ config, lib, pkgs, ... }:
+{
+}
+"""
+
+
+def _configuration(p: dict, module_names: list[str]) -> str:
+    imports = ["./hardware-configuration.nix"]
+    imports += [f"./modules/{n}.nix" for n in module_names]
+    imports.append("./custom.nix")
+    listing = "\n".join(f"    {i}" for i in imports)
+    return (
+        f"{HEADER}\n"
+        "{ ... }:\n"
+        "{\n"
+        "  imports = [\n"
+        f"{listing}\n"
+        "  ];\n"
+        "\n"
+        "  # De NixOS-versie waarmee dit systeem voor het eerst is geïnstalleerd.\n"
+        "  # Verander dit niet bij een upgrade; het beschermt je bestaande gegevens.\n"
+        f"  system.stateVersion = {nstr(p['state_version'])};\n"
+        "}\n"
+    )
+
+
+def _flake(p: dict) -> str:
+    return (
+        f"{HEADER}\n"
+        "{\n"
+        f'  description = "NixOS-configuratie voor {p["hostname"]}";\n'
+        "\n"
+        f'  inputs.nixpkgs.url = "github:NixOS/nixpkgs/{p["nixpkgs_branch"]}";\n'
+        "\n"
+        "  outputs = { nixpkgs, ... }: {\n"
+        f"    nixosConfigurations.{nstr(p['hostname'])} = nixpkgs.lib.nixosSystem {{\n"
+        "      modules = [ ./configuration.nix ];\n"
+        "    };\n"
+        "  };\n"
+        "}\n"
+    )
+
+
+# ------------------------------------------------------------ publieke API
+
+
+def generate(prefs: dict | None) -> list[GeneratedFile]:
+    p = merge_defaults(prefs)
+    errors = validate(p)
+    if errors:
+        raise PrefsError(errors)
+
+    files: list[GeneratedFile] = []
+    module_files: list[GeneratedFile] = []
+    for name, build in MODULES:
+        module = build(p)
+        if not module.empty:
+            module_files.append(GeneratedFile(f"modules/{name}.nix", module.render()))
+    names = [Path(f.path).stem for f in module_files]
+
+    if p["flake"]:
+        files.append(GeneratedFile("flake.nix", _flake(p)))
+    files.append(GeneratedFile("configuration.nix", _configuration(p, names)))
+    files.extend(module_files)
+    files.append(GeneratedFile("custom.nix", CUSTOM_TEMPLATE, managed=False))
+    return files
+
+
+@dataclass
+class WriteReport:
+    out_dir: Path
+    changed: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        lines = [f"Map: {self.out_dir}"]
+        if self.changed:
+            lines.append("Geschreven: " + ", ".join(self.changed))
+        if self.unchanged:
+            lines.append("Ongewijzigd: " + ", ".join(self.unchanged))
+        if self.kept:
+            lines.append("Je eigen bestand bewaard: " + ", ".join(self.kept))
+        if self.removed:
+            lines.append("Verwijderd (niet meer nodig): " + ", ".join(self.removed))
+        lines.extend(f"Let op: {w}" for w in self.warnings)
+        return "\n".join(lines)
+
+
+def write_files(
+    files: list[GeneratedFile],
+    out_dir: Path,
+    prefs: dict | None = None,
+    hardware_source: Path = Path("/etc/nixos/hardware-configuration.nix"),
+) -> WriteReport:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = WriteReport(out_dir)
+
+    for f in files:
+        target = out_dir / f.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not f.managed and target.exists():
+            report.kept.append(f.path)
+            continue
+        if target.exists() and target.read_text(encoding="utf-8") == f.content:
+            report.unchanged.append(f.path)
+            continue
+        target.write_text(f.content, encoding="utf-8")
+        report.changed.append(f.path)
+
+    # Modules die we eerder schreven maar nu niet meer nodig zijn.
+    wanted = {f.path for f in files}
+    modules_dir = out_dir / "modules"
+    if modules_dir.is_dir():
+        for old in sorted(modules_dir.glob("*.nix")):
+            rel = f"modules/{old.name}"
+            if rel not in wanted and MARKER in old.read_text(encoding="utf-8"):
+                old.unlink()
+                report.removed.append(rel)
+
+    hw = out_dir / "hardware-configuration.nix"
+    if not hw.exists():
+        if hardware_source.exists():
+            shutil.copyfile(hardware_source, hw)
+            report.changed.append("hardware-configuration.nix (gekopieerd van " + str(hardware_source) + ")")
+        else:
+            report.warnings.append(
+                "hardware-configuration.nix ontbreekt. Maak het met: "
+                "nixos-generate-config --show-hardware-config > hardware-configuration.nix"
+            )
+
+    if prefs is not None:
+        p = merge_defaults(prefs)
+        (out_dir / MANIFEST).write_text(json.dumps(p, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return report
+
+
+def apply_command(out_dir: Path, prefs: dict) -> str:
+    p = merge_defaults(prefs)
+    out = Path(out_dir)
+    if p["flake"]:
+        return f"sudo nixos-rebuild switch --flake {shlex.quote(f'{out}#{p['hostname']}')}"
+    return f"sudo nixos-rebuild switch -I {shlex.quote(f'nixos-config={out}/configuration.nix')}"
