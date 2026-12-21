@@ -163,7 +163,7 @@ CATALOG = (
         (
             Package("kodi", "Kodi"),
             Package("retroarch-free", "RetroArch met vrije emulators"),
-            Package("retroarch-full", "RetroArch met alle emulators (ook niet-vrije)", unfree=True),
+            Package("retroarch-full", "RetroArch met alle emulators", unfree=True),
         ),
     ),
     (

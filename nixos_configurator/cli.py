@@ -45,12 +45,24 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("defaults", help="toon de standaardvoorkeuren als JSON")
     sub.add_parser("gui", help="start de grafische interface")
+    o = sub.add_parser("options", help="toon alle opties die de configurator kent")
+    o.add_argument("--update-readme", metavar="PAD", help="schrijf de lijst in dit README-bestand")
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "gui"
 
     if cmd == "defaults":
         print(json.dumps(default_prefs(), indent=2, ensure_ascii=False))
+        return 0
+
+    if cmd == "options":
+        from . import docs
+
+        if args.update_readme:
+            changed = docs.update_readme(Path(args.update_readme))
+            print("README bijgewerkt." if changed else "README was al actueel.")
+        else:
+            print(docs.options_markdown())
         return 0
 
     if cmd == "gui":

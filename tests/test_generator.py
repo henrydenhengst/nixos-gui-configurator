@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from nixos_configurator import docs  # noqa: E402
 from nixos_configurator.check import parse_errors  # noqa: E402
 from nixos_configurator.generator import (  # noqa: E402
     MARKER,
@@ -20,6 +21,7 @@ from nixos_configurator.generator import (  # noqa: E402
 from nixos_configurator.options import ALL_FIELDS, CATALOG, TOOL_SETS, pkg_key  # noqa: E402
 
 HAS_NIX = shutil.which("nix-instantiate") is not None
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def files_dict(prefs):
@@ -481,6 +483,49 @@ class WriteTests(unittest.TestCase):
             self.assertIn(MARKER, path.read_text())
 
 
+class DocsTests(unittest.TestCase):
+    def test_readme_options_block_is_current(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        start = readme.index(docs.BEGIN)
+        end = readme.index(docs.END) + len(docs.END)
+        self.assertEqual(
+            readme[start:end],
+            docs.block(),
+            "De optielijst in README.md is verouderd. Draai: "
+            "python3 -m nixos_configurator options --update-readme README.md",
+        )
+
+    def test_every_option_is_documented(self):
+        text = docs.options_markdown()
+        for f in ALL_FIELDS:
+            if not f.key.startswith("pkg."):
+                self.assertIn(f"**{f.label}**", text, f.key)
+        for _category, packages in CATALOG:
+            for pk in packages:
+                self.assertIn(pk.label, text)
+
+    def test_update_readme_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "R.md"
+            path.write_text(f"voor\n{docs.BEGIN}\nVEROUDERDE-PLAATSHOUDER\n{docs.END}\nna\n", encoding="utf-8")
+            self.assertTrue(docs.update_readme(path))
+            self.assertFalse(docs.update_readme(path))
+            text = path.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("voor\n") and text.endswith("\nna\n"))
+            self.assertNotIn("VEROUDERDE-PLAATSHOUDER", text)
+
+
+@unittest.skipUnless(HAS_NIX, "nix-instantiate ontbreekt")
+class RepoFilesTests(unittest.TestCase):
+    def test_flake_and_shell_parse(self):
+        for name in ("flake.nix", "shell.nix"):
+            with self.subTest(file=name):
+                proc = subprocess.run(
+                    ["nix-instantiate", "--parse", str(ROOT / name)], capture_output=True, text=True, timeout=60
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 class CliTests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run(
@@ -495,6 +540,12 @@ class CliTests(unittest.TestCase):
         proc = self.run_cli("generate", "--stdout")
         self.assertEqual(proc.returncode, 0)
         self.assertIn("===== configuration.nix =====", proc.stdout)
+
+    def test_options_command(self):
+        proc = self.run_cli("options")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("### Systeem", proc.stdout)
+        self.assertIn("**Computernaam**", proc.stdout)
 
     def test_invalid_prefs_exit_code(self):
         with tempfile.TemporaryDirectory() as td:
